@@ -55,7 +55,7 @@ or `exit` to quit. For a single command, use one of the examples below.
 | Command | Action |
 | --- | --- |
 | `tu_grabber init` | Refresh account data and show status. |
-| `tu_grabber status` | Show player resources, active event names and event energy. |
+| `tu_grabber status` | Show player resources, daily quests, active event names and event energy. |
 | `tu_grabber claim all` | Try to collect rewards from all four event types. |
 | `tu_grabber claim brawl` | Collect Brawl rewards. |
 | `tu_grabber claim war` | Collect Guild War rewards. |
@@ -66,7 +66,8 @@ or `exit` to quit. For a single command, use one of the examples below.
 | `tu_grabber fuse deck preview` | List ready fusions in the active attack deck without changing anything. |
 | `tu_grabber fuse deck` | Fuse eligible copies and put each result back into the active deck. |
 | `tu_grabber hunt` | List arena opponents and their IDs. |
-| `tu_grabber grab` | Show the opponent's deck from the last battle. |
+| `tu_grabber grab` | Show the last opponent's deck and save it if the PvP battle is complete. |
+| `tu_grabber decks 12345` | Show up to five saved decks for a player ID, newest first. Reads the local database only. |
 | `tu_grabber arena` | Fight the first available arena opponent. |
 | `tu_grabber arena refresh` | Spend **50 gold** once to refresh and list arena opponents without fighting. |
 | `tu_grabber arena 12345` | Fight a specific opponent. Replace 12345 with an ID from `hunt`. |
@@ -82,6 +83,25 @@ session. It runs `init` if the cache is empty, including on a standalone
 `tu_grabber status` call. Use `init` to refresh after energy regenerates.
 Status covers Brawl, Guild War, Conquest and Raid. Energy is shown as
 current/maximum when available. `?` means the server omitted the balance.
+
+### Daily quests
+
+`status` and `init` list current daily arena objectives with their progress
+and rewards. A standalone `arena` can request `init` before the fight to
+check starting progress. After the fight, each newly completed quest gets
+its own line, including when several finish together. For example,
+
+```text
+Daily quest complete: Frequent Attacker - 2 WB
+Daily quest complete: Imperial Killer - 20 Dominion shards
+```
+
+The client also reports SP rewards. If the server omits reward details,
+the client uses the known amounts for daily quest IDs from
+[`achievements.xml`](https://mobile.tyrantonline.com/assets/achievements.xml).
+The messages do not trigger a claim or verify a change in your balance.
+
+### Event and arena commands
 
 You can also use `brawl claim`, `war claim`, `raid claim` or `conquest claim`.
 `claim all` reports each event separately. An event may still be running or
@@ -100,6 +120,23 @@ refills or waits for energy to recharge.
 
 If a battle times out or the outcome is unclear, check `tu_grabber grab`
 before starting another fight.
+
+## Opponent deck history
+
+`arena`, `brawl`, `brawl all`, `war` and `grab` save opponent decks after
+completed PvP battles in the user database (`-b`, default `~/.tu-deck-grabber.udb`).
+PvE opponents and event fortresses are excluded. Existing databases
+can be used as they are. Refreshing opponents with `hunt` keeps the history.
+
+Use `decks 12345` with a player ID from `hunt` or a battle result to see the five most
+recent decks. Each row shows the last battle time and the number of known
+cards. For example, `8/10` means two cards are still hidden. The count
+excludes the commander and dominions. A `?` means the total was unavailable.
+
+The newest compatible deck is updated first. The commander and dominions
+must match, and the highest observed count of each card must fit in the
+reported deck size. Seeing fewer cards later keeps previously revealed
+copies. Different decks can look identical while cards are hidden.
 
 ## Deck upgrades and fusion
 

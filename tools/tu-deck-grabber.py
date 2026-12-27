@@ -5,6 +5,7 @@ import sys
 import re
 import time
 import pickle
+import shutil
 import urllib
 import urllib3
 import json
@@ -15,6 +16,7 @@ import optparse
 
 from random import randint
 from typing import *
+from collections import Counter
 
 from xml.dom import minidom
 from xml.etree import ElementTree
@@ -61,8 +63,9 @@ BASIC_BODY_PARAMS = {
 # parse options
 parser = optparse.OptionParser(
     usage="%prog [options] [command]",
-    description="Commands: init, status, upgrade deck [preview], fuse deck [preview], hunt, grab, arena [refresh|target_user_id], brawl [all|rank], war [slot_id], exit. "
-                "Use status for cached account and event energy, init to refresh. "
+    description="Commands: init, status, upgrade deck [preview], fuse deck [preview], hunt, grab, decks <user_id>, arena [refresh|target_user_id], brawl [all|rank], war [slot_id], exit. "
+                "Use status for resources, daily quests and event energy, init to refresh. "
+                "Use decks <user_id> for saved opponent decks. Arena reports daily quest rewards. "
                 "Use claim all or claim <brawl|war|raid|conquest> for event rewards. "
                 "Use arena refresh to reroll opponents for 50 gold without fighting. "
                 "Use brawl rank to see points and nearby ranks, or brawl all to spend "
@@ -134,13 +137,49 @@ def getAllChildElementNodes(n, nodeName):
 
 
 class UserDbEntry:
+    MAX_DECKS = 5
+
     def __init__(self, kv):
         self.user_id = int(kv['user_id'])
-        self.name = kv['name']
-        self.guild_name = (kv['guild_name'] or '') if ('guild_name' in kv) else ''
-        self.level = int(kv['level'])
-        self.elo = int(kv['hunting_elo'])
+        self.name = kv.get('name') or f'Player {self.user_id}'
+        self.guild_name = kv.get('guild_name') or ''
+        self.level = int(kv.get('level') or 0)
+        self.elo = int(kv.get('hunting_elo') or 0)
+        self.decks = []
         self._refreshed_at = int(time.time())
+
+    def __setstate__(self, state):
+        # Older user-db pickles contain profiles only.
+        self.decks = []
+        self.__dict__.update(state)
+
+    def remember_deck(self, commander_id, dominions, cards, size, updated_at):
+        # Deck order is irrelevant. Each sighting proves a minimum copy count.
+        deck = dict(commander_id=commander_id, dominions=dominions, cards=cards,
+                    size=size, updated_at=updated_at)
+        history = self.decks.copy()
+        for index, old in enumerate(self.decks):  # newest compatible observation wins
+            if old['commander_id'] != commander_id or old['dominions'] != dominions:
+                continue
+            if size and old['size'] and size != old['size']:
+                continue
+            combined = cards | old['cards']
+            capacity = size or old['size']
+            if capacity and sum(combined.values()) > capacity:
+                continue
+            if not capacity and combined != cards and combined != old['cards']:
+                continue
+            deck.update(cards=combined, size=capacity, updated_at=max(updated_at, old['updated_at']))
+            history.pop(index)
+            break
+        history.insert(0, deck)
+        history.sort(key=lambda d: d['updated_at'], reverse=True)
+        history = history[:self.MAX_DECKS]
+        if history == self.decks:
+            return False
+        self.decks = history
+        return True
+
     def __cmp__(self, other):
         if self.user_id > other.user_id: return 1
         if self.user_id < other.user_id: return -1
@@ -161,6 +200,9 @@ class UserDb:
         self.id2entry = dict((x.user_id, x) for x in (entries or []))
         self._dirty = False
     def append(self, entry):
+        previous = self.getByUserId(entry.user_id)
+        if previous is not None and previous is not entry:
+            entry.decks = previous.decks
         self.id2entry[entry.user_id] = entry
         self._refreshed_at = int(time.time())
         self._dirty = True
@@ -495,6 +537,107 @@ class ApiError(Exception):
     pass
 
 
+def positive_int(value):
+    return (int(value) or None) if str(value).isdecimal() else None
+
+
+def daily_quests(rows):
+    # Type 9 also covers limited-time PvP challenges. Only the 2xxx series
+    # in achievements.xml belongs to the daily rotation.
+    if isinstance(rows, dict) and ('id' in rows or 'achievement_id' in rows):
+        rows = [(None, rows)]
+    elif isinstance(rows, dict):
+        rows = rows.items()
+    elif isinstance(rows, list):
+        rows = ((None, row) for row in rows)
+    else:
+        return
+    for key, row in rows:
+        if not isinstance(row, dict):
+            row = {'id': row} if key is None else {}
+        qid = positive_int(row.get('achievement_id') or row.get('id') or key)
+        if qid and 2000 <= qid < 3000 and str(row.get('type', 9)) == '9':
+            yield qid, row
+
+
+def quest_done(quest):
+    if str(quest.get('status')).lower() in ('1', 'true'):
+        return True
+    goal = positive_int(quest.get('max_progress'))
+    return goal is not None and (positive_int(quest.get('progress')) or 0) >= goal
+
+
+# Fallback for replies with an achievement ID but no reward details, including
+# missing <card> attributes. Source: mobile.tyrantonline.com/assets/achievements.xml
+DAILY_REWARDS = {
+    '20 Dominion shards': {2001, 2002, 2003, 2004, 2005, 2014, 2015, 2016, 2017, 2018,
+                           2027, 2028, 2029, 2030, 2031, 2032, 2033, 2036},
+    '30 SP': {2006, 2007, 2008, 2009, 2010, 2011, 2013, 2019, 2020, 2021, 2022, 2023,
+              2037, 2039, 2040},
+    '2 WB': {2024, 2025, 2034, 2035, 2038, 2041, 2042, 2043, 2044},
+}
+
+
+def quest_reward(qid, quest):
+    reward = quest.get('reward')
+    if not isinstance(reward, dict):
+        reward = {}
+    parts = []
+    for key in ('wb', 'sp'):
+        value = positive_int(reward.get(key))
+        if value:
+            parts.append(f"{value} {key.upper()}")
+    cards = reward.get('card') or reward.get('cards') or []
+    if not isinstance(cards, list):
+        cards = [cards]
+    for card in cards:
+        if isinstance(card, dict):
+            cid = card.get('id') or card.get('card_id')
+            amount = card.get('amount') or card.get('number')
+            if not cid:
+                for shard in ('43451', '43452'):
+                    if shard in card:
+                        cid, amount = shard, card[shard]
+                        break
+        else:
+            cid, amount = card, reward.get('amount')
+        if str(cid) in ('43451', '43452'):
+            if positive_int(amount):
+                parts.append(f"{amount} Dominion shards")
+            elif qid in DAILY_REWARDS['20 Dominion shards']:
+                parts.append('20 Dominion shards')
+            else:
+                parts.append('Dominion shards')
+    if parts:
+        return ', '.join(parts)
+    return next((label for label, ids in DAILY_REWARDS.items() if qid in ids), 'reward unknown')
+
+
+def quest_label(qid, quest):
+    return quest.get('name') or quest.get('description') or f'Quest #{qid}'
+
+
+def show_daily_quests(quests):
+    now = int(time.time())
+    print(" * Daily quests:")
+    shown = 0
+    for qid, quest in quests.items():
+        end = positive_int(quest.get('end_time'))
+        if end and end <= now:
+            continue
+        label = quest_label(qid, quest)
+        description = quest.get('description') or quest.get('desc')
+        if description and description != label:
+            label += f" - {description}"
+        progress = f"{quest.get('progress', '?')}/{quest.get('max_progress', '?')}"
+        if quest_done(quest):
+            progress = 'done'
+        print(f"   {label} [{progress}] - {quest_reward(qid, quest)}")
+        shown += 1
+    if not shown:
+        print("   No current daily quests.")
+
+
 class TUApiClient:
     EVENT_KEYS = ('active_brawl_data', 'player_brawl_data', 'active_war_event',
                   'faction_war', 'current_raids', 'raid_info', 'conquest_data')
@@ -507,6 +650,7 @@ class TUApiClient:
         self.lastUserDecks = {}
         self.lastUserData = {}
         self.lastEventData = None
+        self.lastDailyQuests = {}
         self.login = login
 
     def __enrich_last_data(self, resp, method_name):
@@ -515,6 +659,19 @@ class TUApiClient:
             if not resp.get('user_data'):
                 return
             self.lastEventData = {}
+            self.lastDailyQuests = {}
+        for key in ('user_achievements', 'completed_achievements'):
+            for qid, row in daily_quests(resp.get(key)):
+                previous = self.lastDailyQuests.get(qid, {})
+                if (previous.get('end_time') and row.get('end_time')
+                        and str(row['end_time']) != str(previous['end_time'])):
+                    previous = {}
+                quest = {**previous, **row}
+                if not row.get('reward') and previous.get('reward'):
+                    quest['reward'] = previous['reward']
+                if key == 'completed_achievements':
+                    quest['status'] = 1
+                self.lastDailyQuests[qid] = quest
         if self.lastEventData is not None:
             for key in self.EVENT_KEYS:
                 if key in resp:
@@ -826,6 +983,11 @@ def arena_target(client, requested):
 def play_battle(client, mode, selection):
     if mode == "arena":
         target = arena_target(client, selection)
+        # A standalone arena call can have a player profile but no quest
+        # snapshot yet. Take one before spending stamina.
+        if client.lastUserData and client.lastEventData is None and not client.lastDailyQuests:
+            client.battle_request("init")
+        before = client.lastDailyQuests.copy()
         reply = client.battle_request("startHuntingBattle", target_user_id=target)
     elif mode == "brawl":
         reply = client.battle_request("fightBrawlBattle")
@@ -844,11 +1006,15 @@ def play_battle(client, mode, selection):
     if battle.get("winner") is None and battle.get("end_time") in (None, "", 0, "0"):
         if not str(battle_id).isdigit() or int(battle_id) <= 0:
             raise ApiError("Missing battle ID. Check the last battle with grab.")
+        if mode == "arena":
+            before = client.lastDailyQuests.copy()
         reply = client.battle_request("playCard", battle_id=battle_id,
                             host_id=PERSONAL_BODY_PARAMS["user_id"], skip=1)
         result = reply.get("battle_data")
         if not isinstance(result, dict) or str(result.get("battle_id", battle_id)) != str(battle_id):
             raise ApiError("Cannot match battle result. Check with grab.")
+        if isinstance(battle.get("card_map"), dict) and isinstance(result.get("card_map"), dict):
+            result["card_map"] = {**battle["card_map"], **result["card_map"]}
         battle = {**battle, **result}
 
     winner = str(battle.get("winner")).lower()
@@ -858,8 +1024,22 @@ def play_battle(client, mode, selection):
         outcome = "Lose"
     else:
         raise ApiError("Outcome unknown. Use grab to check before starting another battle.")
-    print(f"{mode}: {outcome} (battle {battle_id}, opponent {battle.get('enemy_name') or '?'})")
-    if battle.get("card_map") and "host_is_attacker" in battle:
+    if mode == "arena":
+        battle.setdefault("enemy_id", target)
+    opponent = battle.get('enemy_name') or '?'
+    enemy_id = positive_int(battle.get('enemy_id'))
+    if enemy_id and is_player_battle(battle, enemy_id):
+        opponent += f" #{enemy_id}"
+    print(f"{mode}: {outcome} (battle {battle_id}, opponent {opponent})")
+    if mode == "arena":
+        completed = dict(daily_quests(reply.get('completed_achievements')))
+        for qid, quest in client.lastDailyQuests.items():
+            old = before.get(qid)
+            if old and quest_done(old) and str(old.get('end_time')) == str(quest.get('end_time')):
+                continue
+            if qid in completed or (old and quest_done(quest)):
+                print(f"Daily quest complete: {quest_label(qid, quest)} - {quest_reward(qid, quest)}")
+    if "host_is_attacker" in battle:
         print_deck(battle, mode=mode)
 
 
@@ -980,15 +1160,23 @@ def doHuntAndEnrichUserDb(client, refresh=False):
             print('INFO: user-db: upgraded entry: {} -> {}'.format(old_entry, new_entry))
             user_db.append(new_entry)
     if user_db._dirty:
-        user_db._dirty = False
-        tmp_udb_fname = udb_fname + '~'
-        old_udb_fname = udb_fname + '.old'
-        with open(tmp_udb_fname, 'wb') as f:
-            pickle.dump(user_db, f)
-        if (os.path.exists(udb_fname)):
-            os.renames(udb_fname, old_udb_fname)
-        os.renames(tmp_udb_fname, udb_fname)
+        sync_user_db()
         print('INFO: user-db: synced to disk: {} (total {} entries)'.format(udb_fname, user_db.size()))
+
+
+def sync_user_db():
+    tmp = udb_fname + '~'
+    user_db._dirty = False
+    try:
+        with open(tmp, 'wb') as f:
+            pickle.dump(user_db, f)
+        if os.path.exists(udb_fname):
+            shutil.copyfile(udb_fname, udb_fname + '.old')
+        os.replace(tmp, udb_fname)
+    except OSError:
+        user_db._dirty = True
+        raise
+
 
 def doGrabLastDeck(client, *custom_suffix):
     global orig_res
@@ -999,49 +1187,85 @@ def doGrabLastDeck(client, *custom_suffix):
     print_deck(res['battle_data'], *custom_suffix)
 
 
+def deck_text(commander, extras, cards):
+    parts = [getCardNameById(commander)]
+    parts.extend(getCardNameById(cid) for cid in extras)
+    by_name = config.getboolean('CORE', 'sort_cards_by_name', fallback=False)
+    for cid in sorted(cards, key=getCardNameById if by_name else None):
+        count = cards[cid]
+        parts.append(getCardNameById(cid) + (f' #{count}' if count > 1 else ''))
+    return ', '.join(parts)
+
+
+def show_opponent_decks(uid):
+    entry = user_db.getByUserId(uid)
+    if not entry or not entry.decks:
+        print(f"No saved decks for player {uid}.")
+        return
+    print(f"{entry.name} ({uid})")
+    for deck in entry.decks:
+        updated = time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(deck['updated_at']))
+        known = sum(deck['cards'].values())
+        text = deck_text(deck['commander_id'], deck['dominions'], deck['cards'])
+        print(f"  {updated}  {known}/{deck['size'] or '?'} cards: {text}")
+
+
+def is_player_battle(battle, enemy_id):
+    if enemy_id <= 0 or str(enemy_id) == PERSONAL_BODY_PARAMS['user_id']:
+        return False
+    # A grab can also return a mission, raid or other PvE battle.
+    for field in ('mission_id', 'campaign_id', 'raid_id', 'quest_id', 'faction_quest_id',
+                  'is_pve', 'is_bot', 'enemy_is_bot'):
+        if str(battle.get(field) or '').lower() not in ('', '0', 'false'):
+            return False
+    return str(battle.get('battle_type')).lower() not in ('mission', 'campaign', 'raid', 'quest', 'pve')
+
+
+def opponent_cards(battle, host_is_attacker):
+    # Card UIDs 1..50 and 101..150 are normal slots. Dominion and fortress
+    # UIDs share the range above those slots, even in surge battles.
+    offset = 100 if host_is_attacker else 0
+    side = 'defend_deck' if host_is_attacker else 'attack_deck'
+    revealed = {}
+    for source in (battle.get(side), battle.get('card_map')):
+        if isinstance(source, dict):
+            for uid, cid in source.items():
+                uid, cid = positive_int(uid), positive_int(cid)
+                if uid and cid:
+                    revealed[uid - offset] = cid
+    cards = Counter()
+    dominions, forts = [], []
+    for uid, cid in revealed.items():
+        if not 1 <= uid < 100:
+            continue
+        if 50001 <= cid <= 55000:  # dominion IDs in xml.cpp
+            dominions.append(cid)
+        elif uid > 50 or id_to_cards.get(cid, {}).get('set') == 8000:
+            forts.append(cid)
+        else:
+            cards[cid] += 1
+    return cards, tuple(sorted(dominions)), forts
+
+
 def print_deck(res, *custom_suffix, mode=None):
-    enemy_id = int(res.get('enemy_id') or -1)
-    enemy_name = res['enemy_name'] if ('enemy_name' in res) else '__UNNAMED__'
-    enemy_size = int(res.get('eds') or 1000)
+    enemy_id = positive_int(res.get('enemy_id')) or 0
+    enemy_name = res.get('enemy_name') or '__UNNAMED__'
+    enemy_size = positive_int(res.get('eds')) or positive_int(res.get('enemy_size'))
     host_size = int(res.get('hds') or 1000)
-    enemy_udb_entry = user_db.id2entry[enemy_id] if (enemy_id in user_db.id2entry) else None
-    end_time = int(res.get('end_time') or time.time())
-    winner = str(res['winner']).lower() in ('1', 'true') if res.get('winner') is not None else None
+    enemy_udb_entry = user_db.getByUserId(enemy_id)
+    end_time = positive_int(res.get('end_time')) or int(time.time())
+    winner = {'1': True, 'true': True, '0': False, 'false': False}.get(str(res.get('winner')).lower())
     rewards_list = res['rewards'] if ('rewards' in res) else None
-    host_is_attacker = str(res['host_is_attacker']).lower() in ('1', 'true')
-    commander = res.get('defend_commander' if host_is_attacker else 'attack_commander')
-    if not commander or not isinstance(res.get('card_map'), dict):
+    if str(res.get('host_is_attacker')).lower() not in ('0', '1', 'true', 'false'):
         print("Incomplete deck data")
         return
-    enemy_commander_id = int(commander)
-    card_map = dict((int(k), int(v)) for (k, v) in res['card_map'].items())
-    is_attacker_card = lambda x: 1 <= x <= 50
-    is_attacker_fort = lambda x: 51 <= x < 100
-    is_defender_card = lambda x: 101 <= x <= 150
-    is_defender_fort = lambda x: 151 <= x < 200
-    is_attacker_both = lambda x: is_attacker_card(x) or is_attacker_fort(x)
-    is_defender_both = lambda x: is_defender_card(x) or is_defender_fort(x)
-    enemy_predicate = is_defender_both if host_is_attacker else is_attacker_both
-    enemy_card_predicate = is_defender_card if host_is_attacker else is_attacker_card
-    enemy_fort_predicate = is_defender_fort if host_is_attacker else is_attacker_fort
-    enemy_card_id_to_count = {}
-    enemy_forts = []
-    enemy_played_cards_count = 0
-    for (card_uid, card_id) in card_map.items():
-        if not enemy_predicate(card_uid):
-            continue
-        if enemy_card_predicate(card_uid):
-            if card_id in enemy_card_id_to_count:
-                enemy_card_id_to_count[card_id] += 1
-            else:
-                enemy_card_id_to_count[card_id] = 1
-        elif enemy_fort_predicate(card_uid):
-            enemy_forts.append(card_id)
-        else:
-            pass # TODO notice?
-
-        if not enemy_fort_predicate(card_uid):
-            enemy_played_cards_count += 1
+    host_is_attacker = str(res['host_is_attacker']).lower() in ('1', 'true')
+    enemy_commander_id = positive_int(res.get('defend_commander' if host_is_attacker else 'attack_commander'))
+    if not enemy_commander_id:
+        print("Incomplete deck data")
+        return
+    cards, dominions, forts = opponent_cards(res, host_is_attacker)
+    known = sum(cards.values())
 
     # determine game type
     game_type = 'Arena'
@@ -1080,37 +1304,34 @@ def print_deck(res, *custom_suffix, mode=None):
             out += 'pvp{:02d}.'.format(pvp_points)
     if config.getboolean('CORE', 'output_hds', fallback=False):
         out += 'hds{:02d}.'.format(host_size)
-    if config.getboolean('CORE', 'output_eds', fallback=False):
+    if enemy_size and config.getboolean('CORE', 'output_eds', fallback=False):
         out += 'eds{:02d}.'.format(enemy_size)
     if config.getboolean('CORE', 'output_guild', fallback=False):
         out += fmt_name(enemy_guild_name) + '.'
     out += fmt_name(enemy_name)
-    if config.getboolean('CORE', 'output_missing', fallback=False):
-        missing_cards = enemy_size - enemy_played_cards_count
+    if enemy_size and config.getboolean('CORE', 'output_missing', fallback=False):
+        missing_cards = enemy_size - known
         if (missing_cards > 0):
             out += '.m{}'.format(missing_cards)
     if custom_suffix:
         out += '.' + '.'.join(fmt_name(x) for x in custom_suffix)
-    out += ': '
-
-    # append commander
-    out += getCardNameById(enemy_commander_id)
-
-    # append forts
-    for card_id in enemy_forts:
-        out += ', ' + getCardNameById(card_id)
-
-    # append cards
-    card_ids_ordered = list(enemy_card_id_to_count.keys())
-    sort_key = (lambda cid: getCardNameById(cid)) if config.getboolean('CORE', 'sort_cards_by_name', fallback=False) else (lambda cid: cid)
-    card_ids_ordered.sort(reverse=False, key=sort_key)
-    for card_id in card_ids_ordered:
-        count = enemy_card_id_to_count[card_id]
-        out += ', ' + getCardNameById(card_id)
-        if (count > 1):
-            out += ' #' + str(count)
+    extras = list(dominions)
+    if game_type not in ('Brawl', 'GW', 'CQ'):
+        extras.extend(forts)
+    out += ': ' + deck_text(enemy_commander_id, extras, cards)
 
     print('Grabbed deck: ' + out)
+
+    if winner is not None and is_player_battle(res, enemy_id) and (known or enemy_size):
+        if enemy_size and known > enemy_size:
+            print("WARN: more cards than deck slots. Skipping user-db update.")
+            return
+        entry = enemy_udb_entry or UserDbEntry(dict(user_id=enemy_id, name=res.get('enemy_name')))
+        if entry.remember_deck(enemy_commander_id, dominions, cards, enemy_size, end_time):
+            user_db.append(entry)
+        if user_db._dirty:
+            sync_user_db()
+
 
 def event_energy(data):
     if not isinstance(data, dict):
@@ -1167,6 +1388,7 @@ def status(client):
     print(f' * Energy: {ud.get("energy", "?")}')
     print(f' * Stamina: {ud.get("stamina", "?")}')
     print(f' * SP: {ud.get("salvage", "?")}')
+    show_daily_quests(client.lastDailyQuests)
     events = list(active_events(client.lastEventData))
     if not events:
         print(" * No active events.")
@@ -1260,12 +1482,16 @@ def run_command(client, words):
         play_battle(client, command, selection)
     elif command == "grab":
         doGrabLastDeck(client, *words[1:])
+    elif command == "decks":
+        if len(words) != 2 or not re.fullmatch(r"[1-9][0-9]*", words[1]):
+            raise ApiError("Usage: decks <user_id>")
+        show_opponent_decks(int(words[1]))
     elif command == "hunt" and len(words) == 1:
         doHuntAndEnrichUserDb(client)
     elif words == ["help"]:
         parser.print_help()
     else:
-        raise ApiError("Commands: init, status, claim <all|brawl|war|raid|conquest>, upgrade deck [preview], fuse deck [preview], hunt, grab, arena [refresh|target_user_id], brawl [all|rank], war [slot_id], exit")
+        raise ApiError("Commands: init, status, claim <all|brawl|war|raid|conquest>, upgrade deck [preview], fuse deck [preview], hunt, grab, decks <user_id>, arena [refresh|target_user_id], brawl [all|rank], war [slot_id], exit")
 
 
 def execute(client, words):
@@ -1835,7 +2061,7 @@ with PoolManager(1,
         try:
             if not args:
                 continue
-            if (args[0] in ('init', 'status', 'upgrade', 'arena', 'claim', 'help')
+            if (args[0] in ('init', 'status', 'upgrade', 'arena', 'claim', 'decks', 'help')
                     or args[0] in CLAIM_METHODS or args[:2] == ['fuse', 'deck']):
                 execute(client, args)
                 continue
@@ -1864,7 +2090,7 @@ with PoolManager(1,
             else:
                 print(
                     f'ERROR: unknown command: {line} (supported: '
-                    f'[ init | status | claim <all|brawl|war|raid|conquest> | grab | hunt | upgrade | fuse | salvage | buyback | buy20 '
+                    f'[ init | status | claim <all|brawl|war|raid|conquest> | grab | decks <user_id> | hunt | upgrade | fuse | salvage | buyback | buy20 '
                     f'| card | dump | deck | dom | arena [refresh|target_user_id] | brawl [all|rank] | war | help | exit/quit ])')
         except Exception as e:
             print(f'ERROR: failed processing command {args[0]}: {e}')
