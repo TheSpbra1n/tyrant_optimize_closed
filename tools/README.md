@@ -70,6 +70,8 @@ or `exit` to quit. For a single command, use one of the examples below.
 | `tu_grabber decks 12345` | Show up to five saved decks for a player ID, newest first. Reads the local database only. |
 | `tu_grabber user 12345` | Show a saved player profile and decks by ID. |
 | `tu_grabber user "^Red Fox"` | Find all saved players whose nicknames start with "Red Fox". |
+| `tu_grabber snapshot` | Print each player's latest saved deck in `grab` format, newest first. |
+| `tu_grabber snapshot guild "^Red Fox" 7 days` | Limit the snapshot to guilds starting with "Red Fox" and decks seen in the last seven days. |
 | `tu_grabber sleep 1.25` | Pause for 1.25 seconds. In the interactive prompt this also sets the delay for `arena next`. |
 | `tu_grabber arena` | Fight the first available arena opponent. |
 | `tu_grabber arena next 3` | Play three arena fights with a one-second pause between fights by default. |
@@ -173,6 +175,39 @@ The newest compatible deck is updated first. The commander and dominions
 must match, and the highest observed count of each card must fit in the
 reported deck size. Seeing fewer cards later keeps previously revealed
 copies. Different decks can look identical while cards are hidden.
+
+### Deck snapshots
+
+`snapshot` reads the local user database without contacting the game or
+changing the saved history. It selects **one deck per player** based on the
+most recent battle time and prints the results newest first. Updating a
+profile with `hunt` does not change the battle time. Players without saved
+decks are skipped.
+
+```sh
+tu_grabber snapshot
+tu_grabber snapshot guild "^(Red Fox|Blue Wolf)$"
+tu_grabber snapshot 7 days
+tu_grabber snapshot 12 hours
+tu_grabber snapshot from-date 2026-12-01
+tu_grabber snapshot guild "Fox" from-date 2026-12-01T18:00:00+03:00
+tu_grabber snapshot "Fox" 3 days > decks.txt
+```
+
+In the interactive prompt, omit `tu_grabber`. The guild filter searches the
+latest saved guild name using a case-insensitive regular expression. The
+`guild` keyword is optional for patterns that cannot be mistaken for dates.
+Without a guild filter, players with unknown guilds are included too.
+
+Relative periods count back from now in hours or 24-hour days. The
+`from-date` boundary is inclusive. An ISO date starts at midnight. Dates
+and times without an offset use the grabber's local time zone (usually UTC
+in Docker). Use `Z` or an explicit offset to specify the time zone.
+
+Each result is one `Grabbed deck:` line using the same display settings
+as `grab`. Older records omit unavailable battle details such as game type
+and outcome. A standalone snapshot skips startup messages so you can redirect
+it to a file. No matches produce an empty file.
 
 ## Deck upgrades and fusion
 

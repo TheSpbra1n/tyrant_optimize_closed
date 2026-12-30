@@ -18,6 +18,7 @@ import optparse
 from random import randint
 from typing import *
 from collections import Counter
+from datetime import datetime
 
 from xml.dom import minidom
 from xml.etree import ElementTree
@@ -62,8 +63,10 @@ BASIC_BODY_PARAMS = {
 }
 
 # parse options
+SNAPSHOT_USAGE = 'snapshot [guild "regex"] [from-date <ISO date> | N days | N hours]'
 COMMANDS = ('init, status, claim <all|brawl|war|raid|conquest>, upgrade deck [preview], '
             'fuse deck [preview], hunt, grab, decks <user_id>, user <id|"regex">, '
+            f'{SNAPSHOT_USAGE}, '
             'sleep <seconds>, arena [refresh|target_user_id|next <count>], '
             'brawl [all|rank], war [slot_id], exit')
 parser = optparse.OptionParser(
@@ -71,6 +74,7 @@ parser = optparse.OptionParser(
     description=f"Commands: {COMMANDS}. "
                 "Use status for resources, daily quests and event energy, init to refresh. "
                 "Use user to find local profiles and decks by ID or nickname regex. "
+                "Snapshot prints each player's latest saved deck in grab format, newest first. "
                 "Use claim for event rewards. Arena reports daily quest rewards. "
                 "Use arena refresh to reroll opponents for 50 gold without fighting. "
                 "Arena next plays consecutive fights, one second apart by default. "
@@ -90,6 +94,13 @@ parser.add_option('-b', '--user-db', metavar='FILE',
     help='specify user-db file [default: %default]'
 )
 (options, args) = parser.parse_args()
+
+
+def startup_info(message):
+    # Keep redirected snapshots free of database and XML loading messages.
+    if not args or args[0].lower() != 'snapshot':
+        print(message)
+
 
 # parse config
 config = configparser.ConfigParser(interpolation=None)
@@ -159,10 +170,10 @@ class UserDbEntry:
         self.decks = []
         self.__dict__.update(state)
 
-    def remember_deck(self, commander_id, dominions, cards, size, updated_at):
+    def remember_deck(self, commander_id, dominions, cards, size, updated_at, **battle):
         # Deck order is irrelevant. Each sighting proves a minimum copy count.
         deck = dict(commander_id=commander_id, dominions=dominions, cards=cards,
-                    size=size, updated_at=updated_at)
+                    size=size, updated_at=updated_at, **battle)
         history = self.decks.copy()
         for index, old in enumerate(self.decks):  # newest compatible observation wins
             if old['commander_id'] != commander_id or old['dominions'] != dominions:
@@ -175,7 +186,10 @@ class UserDbEntry:
                 continue
             if not capacity and combined != cards and combined != old['cards']:
                 continue
-            deck.update(cards=combined, size=capacity, updated_at=max(updated_at, old['updated_at']))
+            # Keep the header from the latest battle even for out-of-order grabs.
+            if old['updated_at'] > updated_at:
+                deck = old.copy()
+            deck.update(cards=combined, size=capacity)
             history.pop(index)
             break
         history.insert(0, deck)
@@ -227,7 +241,7 @@ udb_fname = os.path.expanduser(options.user_db)
 if os.path.exists(udb_fname):
     with open(udb_fname, 'rb') as f:
         user_db = pickle.load(f)
-        print('INFO: user-db(total {} entries) loaded from dump: {}'.format(user_db.size(), udb_fname))
+        startup_info('INFO: user-db(total {} entries) loaded from dump: {}'.format(user_db.size(), udb_fname))
 
 id_to_cards = {}
 fusion_from_cards = {}
@@ -320,22 +334,22 @@ xml_fname = os.path.join(os.path.expanduser(XML_DIR), 'fusion_recipes_cj2.xml')
 while os.path.exists(xml_fname):
     st = os.stat(xml_fname)
     xml_file_hash = int(st.st_mtime * 0x1b1 + st.st_size) & 0xFFFFFFFF
-    print('INFO: fusion recipes xml file: {} (hash: 0x{:08x})'.format(xml_fname, xml_file_hash))
+    startup_info('INFO: fusion recipes xml file: {} (hash: 0x{:08x})'.format(xml_fname, xml_file_hash))
 
     dump_fname = re.sub(r'\.xml$', '.pck', xml_fname)
     if os.path.exists(dump_fname):
         with open(dump_fname, 'rb') as f:
             xmagic = pickle.load(f)
             if xmagic != TUF_VERSION:
-                print('INFO: reloading {}: old format'.format(xml_fname))
+                startup_info('INFO: reloading {}: old format'.format(xml_fname))
             else:
                 xhash = pickle.load(f)
                 if xhash == xml_file_hash:
                     fusion_from_cards.update(pickle.load(f))
                     fusion_into_cards.update(pickle.load(f))
-                    print('INFO: image of {} loaded from dump: {}'.format(xml_fname, dump_fname))
+                    startup_info('INFO: image of {} loaded from dump: {}'.format(xml_fname, dump_fname))
                     break
-                print('INFO: reloading {}: dumped hash(0x{:08x}) <> actual hash(0x{:08x})'.format(xml_fname, xhash, xml_file_hash))
+                startup_info('INFO: reloading {}: dumped hash(0x{:08x}) <> actual hash(0x{:08x})'.format(xml_fname, xhash, xml_file_hash))
 
     xml = minidom.parse(xml_fname)
     root = getFirstChildElementNode(xml, 'root')
@@ -368,7 +382,7 @@ while os.path.exists(xml_fname):
         pickle.dump(xml_file_hash, f)
         pickle.dump(fusion_from_cards, f)
         pickle.dump(fusion_into_cards, f)
-        print('INFO: {} parsed & image saved to dump: {}'.format(xml_fname, dump_fname))
+        startup_info('INFO: {} parsed & image saved to dump: {}'.format(xml_fname, dump_fname))
     break # exit loop
 
 # cards
@@ -378,21 +392,21 @@ for i in range(1, 100):
         break
     st = os.stat(xml_fname)
     xml_file_hash = int(((st.st_mtime * 31) + i) * 31 + st.st_size) & 0xFFFFFFFF
-    print('INFO: next cards xml file: {} (hash: 0x{:08x})'.format(xml_fname, xml_file_hash))
+    startup_info('INFO: next cards xml file: {} (hash: 0x{:08x})'.format(xml_fname, xml_file_hash))
 
     dump_fname = re.sub(r'\.xml$', '.pck', xml_fname)
     if os.path.exists(dump_fname):
         with open(dump_fname, 'rb') as f:
             xmagic = pickle.load(f)
             if xmagic != TUC_VERSION:
-                print('INFO: reloading {}: old format'.format(xml_fname))
+                startup_info('INFO: reloading {}: old format'.format(xml_fname))
             else:
                 xhash = pickle.load(f)
                 if xhash == xml_file_hash:
                     id_to_cards.update(pickle.load(f))
-                    print('INFO: image of {} loaded from dump: {}'.format(xml_fname, dump_fname))
+                    startup_info('INFO: image of {} loaded from dump: {}'.format(xml_fname, dump_fname))
                     continue
-                print('INFO: reloading {}: dumped hash(0x{:08x}) <> actual hash(0x{:08x})'.format(xml_fname, xhash, xml_file_hash))
+                startup_info('INFO: reloading {}: dumped hash(0x{:08x}) <> actual hash(0x{:08x})'.format(xml_fname, xhash, xml_file_hash))
 
     file_cards_by_id = {}
     xml = minidom.parse(xml_fname)
@@ -465,7 +479,7 @@ for i in range(1, 100):
         pickle.dump(TUC_VERSION, f)
         pickle.dump(xml_file_hash, f)
         pickle.dump(file_cards_by_id, f)
-        print('INFO: {} parsed & image saved to dump: {}'.format(xml_fname, dump_fname))
+        startup_info('INFO: {} parsed & image saved to dump: {}'.format(xml_fname, dump_fname))
     id_to_cards.update(file_cards_by_id)
 
 # apply orig_set (only for fusions with single source)
@@ -1242,17 +1256,21 @@ def show_saved_decks(entry):
         print(f"  {updated}  {known}/{deck['size'] or '?'} cards: {text}")
 
 
+def search_regex(query, field):
+    # Also accept the /regex/ notation used by card.
+    pattern = query[1:-1] if re.fullmatch(r'/.+/', query) else query
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except (re.error, OverflowError) as error:
+        raise ApiError(f"Invalid {field} regex: {error}") from None
+
+
 def show_users(query):
     if query.isdecimal():
         entry = user_db.getByUserId(int(query))
         matches = [entry] if entry else []
     else:
-        # Also accept the /regex/ notation used by card.
-        pattern = query[1:-1] if re.fullmatch(r'/.+/', query) else query
-        try:
-            regex = re.compile(pattern, re.IGNORECASE)
-        except (re.error, OverflowError) as error:
-            raise ApiError(f"Invalid nickname regex: {error}") from None
+        regex = search_regex(query, "nickname")
         matches = [entry for entry in user_db.id2entry.values() if regex.search(entry.name)]
     if not matches:
         print(f"No matching user in the local database for {query!r}.")
@@ -1263,6 +1281,57 @@ def show_users(query):
             show_saved_decks(entry)
         else:
             print("  No saved decks.")
+
+
+def snapshot_from_date(value):
+    period = re.fullmatch(r'(\d+)\s+(day|hour)s?', value, re.IGNORECASE)
+    if period:
+        seconds = 86400 if period[2].lower() == 'day' else 3600
+        return int(time.time()) - int(period[1]) * seconds
+    try:
+        # Naive dates use the same local time zone as grab's date prefix.
+        return datetime.fromisoformat(value).timestamp()
+    except (ValueError, OverflowError, OSError):
+        raise ApiError("Expected an ISO date or time, N days or N hours") from None
+
+
+def snapshot_filters(args):
+    guild = since = None
+    while args:
+        key = args[0].lower()
+        if key in ('guild', 'from-date'):
+            args = args[1:]
+        elif re.match(r'^\d{4}-\d|^\d+\s+(day|hour)s?$', key) or (key.isdecimal() and len(args) > 1):
+            key = 'from-date'
+        else:
+            key = 'guild'
+        if not args or not args[0]:
+            raise ApiError(f"Usage: {SNAPSHOT_USAGE}")
+        value, *args = args
+        if key == 'guild' and guild is None:
+            guild = search_regex(value, "guild")
+        elif key == 'from-date' and since is None:
+            if value.isdecimal() and args and args[0].lower() in ('day', 'days', 'hour', 'hours'):
+                value += ' ' + args[0]
+                args = args[1:]
+            since = snapshot_from_date(value)
+        else:
+            raise ApiError(f"Usage: {SNAPSHOT_USAGE}")
+    return guild, since
+
+
+def show_snapshot(args):
+    guild, since = snapshot_filters(args)
+    rows = []
+    for entry in user_db.id2entry.values():
+        if not entry.decks or (guild is not None and not guild.search(entry.guild_name)):
+            continue
+        latest = max(entry.decks, key=lambda deck: deck['updated_at'])
+        if since is None or latest['updated_at'] >= since:
+            rows.append((entry, latest))
+    rows.sort(key=lambda row: row[1]['updated_at'], reverse=True)
+    for entry, deck in rows:
+        print(grab_line(entry.name, entry.guild_name, deck))
 
 
 def is_player_battle(battle, enemy_id):
@@ -1300,6 +1369,41 @@ def opponent_cards(battle, host_is_attacker):
         else:
             cards[cid] += 1
     return cards, tuple(sorted(dominions)), forts
+
+
+def grab_line(name, guild, deck, custom_suffix=()):
+    def enabled(key):
+        return config.getboolean('CORE', 'output_' + key, fallback=False)
+
+    def fmt_name(value):
+        return re.sub(r'(?a)[^\w]', '_', value)
+
+    # Older saved decks lack battle-specific fields. Only a live, unfinished
+    # battle has an explicit winner of None.
+    parts = []
+    if deck.get('game_type') and enabled('game_type'):
+        parts.append(deck['game_type'])
+    if enabled('timestamp'):
+        parts.append(time.strftime('%Y%m%d', time.localtime(deck['updated_at'])))
+    if 'winner' in deck and enabled('winlose'):
+        parts.append({True: 'Win', False: 'Lose', None: 'BIP'}[deck['winner']])
+    if deck.get('pvp_points') is not None and enabled('pvp_points'):
+        parts.append(f"pvp{deck['pvp_points']:02d}")
+    if 'host_size' in deck and enabled('hds'):
+        parts.append(f"hds{deck['host_size']:02d}")
+    if deck['size'] and enabled('eds'):
+        parts.append(f"eds{deck['size']:02d}")
+    if enabled('guild'):
+        parts.append(fmt_name(guild or '__UNKNOWN__'))
+    parts.append(fmt_name(name))
+    if deck['size'] and enabled('missing'):
+        missing = deck['size'] - sum(deck['cards'].values())
+        if missing > 0:
+            parts.append(f'm{missing}')
+    parts.extend(fmt_name(x) for x in custom_suffix)
+    extras = list(deck['dominions']) + deck.get('forts', [])
+    text = deck_text(deck['commander_id'], extras, deck['cards'])
+    return f"Grabbed deck: {'.'.join(parts)}: {text}"
 
 
 def print_deck(res, *custom_suffix, mode=None):
@@ -1341,48 +1445,20 @@ def print_deck(res, *custom_suffix, mode=None):
     if mode:
         game_type = {'arena': 'Arena', 'brawl': 'Brawl', 'war': 'GW'}[mode]
 
-    # deck header
-    enemy_guild_name = enemy_udb_entry and enemy_udb_entry.guild_name or '__UNKNOWN__'
-    out = ''
-    fmt_name = lambda n: re.sub(r'(?a)[^\w]', '_', n)
-    if config.getboolean('CORE', 'output_game_type', fallback=False):
-        out += game_type + '.'
-    if config.getboolean('CORE', 'output_timestamp', fallback=False):
-        out += time.strftime('%Y%m%d', time.localtime(end_time)) + '.'
-    if config.getboolean('CORE', 'output_winlose', fallback=False):
-        if winner is not None:
-            out += 'Win.' if winner else 'Lose.'
-        else:
-            out += 'BIP.' # Battle In Progress
-    if config.getboolean('CORE', 'output_pvp_points', fallback=False):
-        if pvp_points is not None:
-            out += 'pvp{:02d}.'.format(pvp_points)
-    if config.getboolean('CORE', 'output_hds', fallback=False):
-        out += 'hds{:02d}.'.format(host_size)
-    if enemy_size and config.getboolean('CORE', 'output_eds', fallback=False):
-        out += 'eds{:02d}.'.format(enemy_size)
-    if config.getboolean('CORE', 'output_guild', fallback=False):
-        out += fmt_name(enemy_guild_name) + '.'
-    out += fmt_name(enemy_name)
-    if enemy_size and config.getboolean('CORE', 'output_missing', fallback=False):
-        missing_cards = enemy_size - known
-        if (missing_cards > 0):
-            out += '.m{}'.format(missing_cards)
-    if custom_suffix:
-        out += '.' + '.'.join(fmt_name(x) for x in custom_suffix)
-    extras = list(dominions)
-    if game_type not in ('Brawl', 'GW', 'CQ'):
-        extras.extend(forts)
-    out += ': ' + deck_text(enemy_commander_id, extras, cards)
-
-    print('Grabbed deck: ' + out)
+    deck = dict(commander_id=enemy_commander_id, dominions=dominions, cards=cards,
+                size=enemy_size, updated_at=end_time, game_type=game_type, winner=winner,
+                pvp_points=pvp_points, host_size=host_size)
+    if forts and game_type not in ('Brawl', 'GW', 'CQ'):
+        deck['forts'] = forts
+    guild = enemy_udb_entry.guild_name if enemy_udb_entry else None
+    print(grab_line(enemy_name, guild, deck, custom_suffix))
 
     if winner is not None and is_player_battle(res, enemy_id) and (known or enemy_size):
         if enemy_size and known > enemy_size:
             print("WARN: more cards than deck slots. Skipping user-db update.")
             return
         entry = enemy_udb_entry or UserDbEntry(dict(user_id=enemy_id, name=res.get('enemy_name')))
-        if entry.remember_deck(enemy_commander_id, dominions, cards, enemy_size, end_time):
+        if entry.remember_deck(**deck):
             user_db.append(entry)
         if user_db._dirty:
             sync_user_db()
@@ -1544,6 +1620,8 @@ def run_command(client, words):
         play_battle(client, command, selection)
     elif command == "grab":
         doGrabLastDeck(client, *words[1:])
+    elif command == "snapshot":
+        show_snapshot(words[1:])
     elif command == "decks":
         if len(words) != 2 or not re.fullmatch(r"[1-9][0-9]*", words[1]):
             raise ApiError("Usage: decks <user_id>")
@@ -2108,6 +2186,7 @@ with PoolManager(1,
         quote = False
         esc = False
         for c in line:
+            preserve_pattern = args and args[0] in ('user', 'snapshot')
             if not esc:
                 if c == '\\':
                     esc = True
@@ -2122,10 +2201,10 @@ with PoolManager(1,
                     continue
             else:
                 esc = False
-                # Keep regex escapes such as \d and \S in nickname searches.
-                if args == ['user'] and c not in ('"', '\\'):
+                # Preserve escapes such as \d and \S in nickname and guild searches.
+                if preserve_pattern and c not in ('"', '\\'):
                     c = '\\' + c
-            if not quote and args != ['user']:
+            if not quote and not preserve_pattern:
                 c = c.lower()
             word = word + c if word else c
         try:
@@ -2134,7 +2213,7 @@ with PoolManager(1,
                 continue
             if not args:
                 continue
-            if (args[0] in ('init', 'status', 'upgrade', 'arena', 'claim', 'decks', 'user', 'sleep', 'help')
+            if (args[0] in ('init', 'status', 'upgrade', 'arena', 'claim', 'decks', 'user', 'snapshot', 'sleep', 'help')
                     or args[0] in CLAIM_METHODS or args[:2] == ['fuse', 'deck']):
                 execute(client, args)
                 continue
@@ -2164,7 +2243,7 @@ with PoolManager(1,
                 print(
                     f'ERROR: unknown command: {line} (supported: '
                     f'[ init | status | claim <all|brawl|war|raid|conquest> | grab | decks <user_id> | hunt | upgrade | fuse | salvage | buyback | buy20 '
-                    f'| card | user <id|"regex"> | dump | deck | dom | sleep <seconds> '
+                    f'| card | user <id|"regex"> | {SNAPSHOT_USAGE} | dump | deck | dom | sleep <seconds> '
                     f'| arena [refresh|target_user_id|next <count>] | brawl [all|rank] | war | help | exit/quit ])')
         except Exception as e:
             print(f'ERROR: failed processing command {args[0]}: {e}')
