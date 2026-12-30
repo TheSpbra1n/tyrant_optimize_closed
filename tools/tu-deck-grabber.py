@@ -3,6 +3,7 @@
 import os
 import sys
 import re
+import math
 import time
 import pickle
 import shutil
@@ -61,16 +62,21 @@ BASIC_BODY_PARAMS = {
 }
 
 # parse options
+COMMANDS = ('init, status, claim <all|brawl|war|raid|conquest>, upgrade deck [preview], '
+            'fuse deck [preview], hunt, grab, decks <user_id>, user <id|"regex">, '
+            'sleep <seconds>, arena [refresh|target_user_id|next <count>], '
+            'brawl [all|rank], war [slot_id], exit')
 parser = optparse.OptionParser(
     usage="%prog [options] [command]",
-    description="Commands: init, status, upgrade deck [preview], fuse deck [preview], hunt, grab, decks <user_id>, arena [refresh|target_user_id], brawl [all|rank], war [slot_id], exit. "
+    description=f"Commands: {COMMANDS}. "
                 "Use status for resources, daily quests and event energy, init to refresh. "
-                "Use decks <user_id> for saved opponent decks. Arena reports daily quest rewards. "
-                "Use claim all or claim <brawl|war|raid|conquest> for event rewards. "
+                "Use user to find local profiles and decks by ID or nickname regex. "
+                "Use claim for event rewards. Arena reports daily quest rewards. "
                 "Use arena refresh to reroll opponents for 50 gold without fighting. "
+                "Arena next plays consecutive fights, one second apart by default. "
+                "Sleep pauses now and sets the interval for this session (e.g. sleep 1.25). "
                 "Use brawl rank to see points and nearby ranks, or brawl all to spend "
-                "available Brawl energy. Other battle commands "
-                "play one fight. Arena defaults to the first "
+                "available Brawl energy. Arena defaults to the first "
                 "available opponent and war to slot 1."
 )
 
@@ -189,6 +195,8 @@ class UserDbEntry:
         if self.guild_name < other.guild_name: return -1
         if self.level > other.level: return 1
         if self.level < other.level: return -1
+        if self.elo > other.elo: return 1
+        if self.elo < other.elo: return -1
         return 0
     def __eq__(self, other):
         return self.__cmp__(other) == 0
@@ -651,6 +659,7 @@ class TUApiClient:
         self.lastUserData = {}
         self.lastEventData = None
         self.lastDailyQuests = {}
+        self.arena_delay = 1.0
         self.login = login
 
     def __enrich_last_data(self, resp, method_name):
@@ -1043,6 +1052,25 @@ def play_battle(client, mode, selection):
         print_deck(battle, mode=mode)
 
 
+def sleep_command(client, value):
+    try:
+        seconds = float(value)
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError
+        time.sleep(seconds)
+    except (ValueError, OverflowError):
+        raise ApiError("Usage: sleep <seconds> (non-negative, e.g. 1.25)") from None
+    client.arena_delay = seconds
+
+
+def play_next_arena(client, count):
+    for index in range(count):
+        if index and client.arena_delay:
+            time.sleep(client.arena_delay)
+        play_battle(client, "arena", None)
+        print(f"Arena fights completed: {index + 1}/{count}")
+
+
 def show_brawl_rank(client):
     state = client.battle_request("init")
     if not state.get("active_brawl_data"):
@@ -1203,11 +1231,38 @@ def show_opponent_decks(uid):
         print(f"No saved decks for player {uid}.")
         return
     print(f"{entry.name} ({uid})")
+    show_saved_decks(entry)
+
+
+def show_saved_decks(entry):
     for deck in entry.decks:
         updated = time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(deck['updated_at']))
         known = sum(deck['cards'].values())
         text = deck_text(deck['commander_id'], deck['dominions'], deck['cards'])
         print(f"  {updated}  {known}/{deck['size'] or '?'} cards: {text}")
+
+
+def show_users(query):
+    if query.isdecimal():
+        entry = user_db.getByUserId(int(query))
+        matches = [entry] if entry else []
+    else:
+        # Also accept the /regex/ notation used by card.
+        pattern = query[1:-1] if re.fullmatch(r'/.+/', query) else query
+        try:
+            regex = re.compile(pattern, re.IGNORECASE)
+        except (re.error, OverflowError) as error:
+            raise ApiError(f"Invalid nickname regex: {error}") from None
+        matches = [entry for entry in user_db.id2entry.values() if regex.search(entry.name)]
+    if not matches:
+        print(f"No matching user in the local database for {query!r}.")
+    for entry in matches:
+        print(f"{entry.name} ({entry.user_id})  Level: {entry.level}  "
+              f"Elo: {entry.elo}  Guild: {entry.guild_name or '-'}")
+        if entry.decks:
+            show_saved_decks(entry)
+        else:
+            print("  No saved decks.")
 
 
 def is_player_battle(battle, enemy_id):
@@ -1452,7 +1507,9 @@ def claim_rewards(client, event):
 
 def run_command(client, words):
     command = words[0].lower()
-    if command in ("init", "status") and len(words) == 1:
+    if command == "sleep":
+        sleep_command(client, words[1] if len(words) == 2 else "")
+    elif command in ("init", "status") and len(words) == 1:
         if command == "init" or client.lastEventData is None or not client.lastUserData:
             client.getUserAccount()
             state = client.runInit()
@@ -1469,6 +1526,11 @@ def run_command(client, words):
         fuse_deck(client, preview=len(words) == 3)
     elif command == "arena" and len(words) == 2 and words[1].lower() == "refresh":
         doHuntAndEnrichUserDb(client, refresh=True)
+    elif command == "arena" and len(words) > 1 and words[1].lower() == "next":
+        count = positive_int(words[2]) if len(words) == 3 else None
+        if not count:
+            raise ApiError("Usage: arena next <count> (positive integer)")
+        play_next_arena(client, count)
     elif command == "brawl" and len(words) == 2 and words[1].lower() == "rank":
         show_brawl_rank(client)
     elif command == "brawl" and len(words) == 2 and words[1].lower() == "all":
@@ -1477,7 +1539,7 @@ def run_command(client, words):
         selection = None
         if len(words) > 1:
             if command == "brawl" or len(words) != 2 or not re.fullmatch(r"[1-9][0-9]*", words[1]):
-                raise ApiError("Expected arena [refresh|target_user_id], brawl [all|rank] or war [slot_id]")
+                raise ApiError("Expected arena [refresh|target_user_id|next <count>], brawl [all|rank] or war [slot_id]")
             selection = int(words[1])
         play_battle(client, command, selection)
     elif command == "grab":
@@ -1486,12 +1548,16 @@ def run_command(client, words):
         if len(words) != 2 or not re.fullmatch(r"[1-9][0-9]*", words[1]):
             raise ApiError("Usage: decks <user_id>")
         show_opponent_decks(int(words[1]))
+    elif command == "user":
+        if len(words) != 2 or not words[1]:
+            raise ApiError('Usage: user <id|"regex">')
+        show_users(words[1])
     elif command == "hunt" and len(words) == 1:
         doHuntAndEnrichUserDb(client)
     elif words == ["help"]:
         parser.print_help()
     else:
-        raise ApiError("Commands: init, status, claim <all|brawl|war|raid|conquest>, upgrade deck [preview], fuse deck [preview], hunt, grab, decks <user_id>, arena [refresh|target_user_id], brawl [all|rank], war [slot_id], exit")
+        raise ApiError(f"Commands: {COMMANDS}")
 
 
 def execute(client, words):
@@ -2013,6 +2079,16 @@ def cmd_dump(client, args):
         return write_dump_safe(args[1], client.getBuybackText())
     return _show_usage()
 
+def command_lines():
+    while True:
+        try:
+            # Readline can return a whole multiline paste in one input() call.
+            yield from input('{} ~> '.format(login)).splitlines()
+        except EOFError:
+            print()
+            return
+
+
 # command loop
 with PoolManager(1,
             timeout = Timeout(connect=15.0, read=20.0, total=30.0),
@@ -2025,16 +2101,7 @@ with PoolManager(1,
     if args:
         sys.exit(execute(client, args))
 
-    while True:
-        try:
-            line = input('{} ~> '.format(login))
-        except EOFError:
-            print()
-            line = None
-        if line is None:
-            break
-        elif not line:
-            continue
+    for line in command_lines():
         args = []
         line = line.strip() + ' '
         word = None
@@ -2045,7 +2112,7 @@ with PoolManager(1,
                 if c == '\\':
                     esc = True
                     continue
-                if c == ' ' and not quote:
+                if c.isspace() and not quote:
                     if word:
                         args.append(word)
                         word = None
@@ -2055,13 +2122,19 @@ with PoolManager(1,
                     continue
             else:
                 esc = False
-            if not quote:
+                # Keep regex escapes such as \d and \S in nickname searches.
+                if args == ['user'] and c not in ('"', '\\'):
+                    c = '\\' + c
+            if not quote and args != ['user']:
                 c = c.lower()
             word = word + c if word else c
         try:
+            if quote:
+                print('ERROR: unterminated quote', file=sys.stderr)
+                continue
             if not args:
                 continue
-            if (args[0] in ('init', 'status', 'upgrade', 'arena', 'claim', 'decks', 'help')
+            if (args[0] in ('init', 'status', 'upgrade', 'arena', 'claim', 'decks', 'user', 'sleep', 'help')
                     or args[0] in CLAIM_METHODS or args[:2] == ['fuse', 'deck']):
                 execute(client, args)
                 continue
@@ -2091,7 +2164,8 @@ with PoolManager(1,
                 print(
                     f'ERROR: unknown command: {line} (supported: '
                     f'[ init | status | claim <all|brawl|war|raid|conquest> | grab | decks <user_id> | hunt | upgrade | fuse | salvage | buyback | buy20 '
-                    f'| card | dump | deck | dom | arena [refresh|target_user_id] | brawl [all|rank] | war | help | exit/quit ])')
+                    f'| card | user <id|"regex"> | dump | deck | dom | sleep <seconds> '
+                    f'| arena [refresh|target_user_id|next <count>] | brawl [all|rank] | war | help | exit/quit ])')
         except Exception as e:
             print(f'ERROR: failed processing command {args[0]}: {e}')
             import traceback

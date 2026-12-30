@@ -2,7 +2,7 @@
 
 Run these commands from the repository root in Bash or Zsh with Docker running.
 The grabber talks to the game server directly. Battle commands play one fight
-unless you select `brawl all`.
+unless you select `arena next <count>` or `brawl all`.
 
 ## Set up once
 
@@ -68,7 +68,11 @@ or `exit` to quit. For a single command, use one of the examples below.
 | `tu_grabber hunt` | List arena opponents and their IDs. |
 | `tu_grabber grab` | Show the last opponent's deck and save it if the PvP battle is complete. |
 | `tu_grabber decks 12345` | Show up to five saved decks for a player ID, newest first. Reads the local database only. |
+| `tu_grabber user 12345` | Show a saved player profile and decks by ID. |
+| `tu_grabber user "^Red Fox"` | Find all saved players whose nicknames start with "Red Fox". |
+| `tu_grabber sleep 1.25` | Pause for 1.25 seconds. In the interactive prompt this also sets the delay for `arena next`. |
 | `tu_grabber arena` | Fight the first available arena opponent. |
+| `tu_grabber arena next 3` | Play three arena fights with a one-second pause between fights by default. |
 | `tu_grabber arena refresh` | Spend **50 gold** once to refresh and list arena opponents without fighting. |
 | `tu_grabber arena 12345` | Fight a specific opponent. Replace 12345 with an ID from `hunt`. |
 | `tu_grabber brawl` | Play one Brawl fight. |
@@ -83,6 +87,28 @@ session. It runs `init` if the cache is empty, including on a standalone
 `tu_grabber status` call. Use `init` to refresh after energy regenerates.
 Status covers Brawl, Guild War, Conquest and Raid. Energy is shown as
 current/maximum when available. `?` means the server omitted the balance.
+
+### Pasting commands and repeating arena fights
+
+Start `tu_grabber` and paste one command per line. For example, this batch
+lists opponents, waits 1.25 seconds, then plays three fights with a
+1.25-second pause between them. It shows status immediately after the last fight.
+
+```text
+hunt
+sleep 1.25
+arena next 3
+status
+```
+
+`sleep <seconds>` pauses immediately and sets the delay for subsequent
+`arena next` commands in the same session. Use `sleep 0` to skip the delay.
+Each new session and standalone invocation starts with a one-second delay.
+
+`arena next <count>` takes a positive integer. Each fight uses the first
+available opponent from a fresh list, just like `arena`. The series stops
+if there is no stamina, no opponent, an API error or an uncertain result.
+It never buys stamina or a rival refresh.
 
 ### Daily quests
 
@@ -121,9 +147,19 @@ refills or waits for energy to recharge.
 If a battle times out or the outcome is unclear, check `tu_grabber grab`
 before starting another fight.
 
-## Opponent deck history
+## Saved players and opponent deck history
 
-`arena`, `brawl`, `brawl all`, `war` and `grab` save opponent decks after
+`user 12345` looks up an exact player ID. Use `user "fox"` to search anywhere
+in a nickname or `user "^Red Fox$"` for a full name. Searches use
+case-insensitive Python regular expressions. The `card` command's slash
+notation also works, for example `user "/^Fox\d+$/"`.
+
+Each match shows the player's name, ID, level, Elo, guild and saved decks.
+Both `user` and `decks` read only the local database. Use `hunt` to update
+profiles for the current arena opponents. Players seen only in battle may
+have a level and Elo of zero and no known guild.
+
+`arena`, `arena next`, `brawl`, `brawl all`, `war` and `grab` save opponent decks after
 completed PvP battles in the user database (`-b`, default `~/.tu-deck-grabber.udb`).
 PvE opponents and event fortresses are excluded. Existing databases
 can be used as they are. Refreshing opponents with `hunt` keeps the history.
