@@ -70,7 +70,8 @@ or `exit` to quit. For a single command, use one of the examples below.
 | `tu_grabber decks 12345` | Show up to five saved decks for a player ID, newest first. Reads the local database only. |
 | `tu_grabber user 12345` | Show a saved player profile and decks by ID. |
 | `tu_grabber user "^Red Fox"` | Find all saved players whose nicknames start with "Red Fox". |
-| `tu_grabber snapshot` | Print each player's latest saved deck in `grab` format, newest first. |
+| `tu_grabber snapshot` | Print each player's latest saved deck as `name: cards`, newest first. |
+| `tu_grabber snapshot comp` | Show each player's latest fully revealed deck. `completed` is an alias for `comp`. |
 | `tu_grabber snapshot guild "^Red Fox" 7 days` | Limit the snapshot to guilds starting with "Red Fox" and decks seen in the last seven days. |
 | `tu_grabber sleep 1.25` | Pause for 1.25 seconds. In the interactive prompt this also sets the delay for `arena next`. |
 | `tu_grabber arena` | Fight the first available arena opponent. |
@@ -186,6 +187,8 @@ decks are skipped.
 
 ```sh
 tu_grabber snapshot
+tu_grabber snapshot comp
+tu_grabber snapshot guild "Fox" 7 days completed
 tu_grabber snapshot guild "^(Red Fox|Blue Wolf)$"
 tu_grabber snapshot 7 days
 tu_grabber snapshot 12 hours
@@ -196,15 +199,22 @@ tu_grabber snapshot "Fox" 3 days > decks.txt
 
 In the interactive prompt, omit `tu_grabber`. The guild filter searches the
 latest saved guild name using a case-insensitive regular expression. The
-`guild` keyword is optional for patterns that cannot be mistaken for dates.
+`guild` keyword is optional for patterns that cannot be mistaken for dates
+or flags. Use `snapshot guild "comp"` to search for a guild containing "comp".
 Without a guild filter, players with unknown guilds are included too.
+
+Use `comp` or `completed` to select the most recent fully revealed deck for
+each player. If the newest deck has 8/10 cards and the previous one has
+10/10, the previous deck is shown if it meets the date filter. Each copy
+counts separately. Commanders and dominions are excluded from the count.
+Decks of unknown size are skipped.
 
 Relative periods count back from now in hours or 24-hour days. The
 `from-date` boundary is inclusive. An ISO date starts at midnight. Dates
 and times without an offset use the grabber's local time zone (usually UTC
 in Docker). Use `Z` or an explicit offset to specify the time zone.
 
-Each result is one `Grabbed deck:` line using the same display settings
+Each line uses the `name: cards` format and the same display settings
 as `grab`. Older records omit unavailable battle details such as game type
 and outcome. A standalone snapshot skips startup messages so you can redirect
 it to a file. No matches produce an empty file.

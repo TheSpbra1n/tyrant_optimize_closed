@@ -63,7 +63,7 @@ BASIC_BODY_PARAMS = {
 }
 
 # parse options
-SNAPSHOT_USAGE = 'snapshot [guild "regex"] [from-date <ISO date> | N days | N hours]'
+SNAPSHOT_USAGE = 'snapshot [guild "regex"] [from-date <ISO date> | N days | N hours] [comp|completed]'
 COMMANDS = ('init, status, claim <all|brawl|war|raid|conquest>, upgrade deck [preview], '
             'fuse deck [preview], hunt, grab, decks <user_id>, user <id|"regex">, '
             f'{SNAPSHOT_USAGE}, '
@@ -74,7 +74,8 @@ parser = optparse.OptionParser(
     description=f"Commands: {COMMANDS}. "
                 "Use status for resources, daily quests and event energy, init to refresh. "
                 "Use user to find local profiles and decks by ID or nickname regex. "
-                "Snapshot prints each player's latest saved deck in grab format, newest first. "
+                "Snapshot prints each player's latest saved deck without the grab prefix, newest first. "
+                "Add comp or completed to select each player's latest fully revealed deck. "
                 "Use claim for event rewards. Arena reports daily quest rewards. "
                 "Use arena refresh to reroll opponents for 50 gold without fighting. "
                 "Arena next plays consecutive fights, one second apart by default. "
@@ -1297,8 +1298,13 @@ def snapshot_from_date(value):
 
 def snapshot_filters(args):
     guild = since = None
+    complete_only = False
     while args:
         key = args[0].lower()
+        if key in ('comp', 'completed'):
+            complete_only = True
+            args = args[1:]
+            continue
         if key in ('guild', 'from-date'):
             args = args[1:]
         elif re.match(r'^\d{4}-\d|^\d+\s+(day|hour)s?$', key) or (key.isdecimal() and len(args) > 1):
@@ -1317,16 +1323,22 @@ def snapshot_filters(args):
             since = snapshot_from_date(value)
         else:
             raise ApiError(f"Usage: {SNAPSHOT_USAGE}")
-    return guild, since
+    return guild, since, complete_only
 
 
 def show_snapshot(args):
-    guild, since = snapshot_filters(args)
+    guild, since, complete_only = snapshot_filters(args)
     rows = []
     for entry in user_db.id2entry.values():
-        if not entry.decks or (guild is not None and not guild.search(entry.guild_name)):
+        if guild is not None and not guild.search(entry.guild_name):
             continue
-        latest = max(entry.decks, key=lambda deck: deck['updated_at'])
+        decks = entry.decks
+        if complete_only:
+            decks = [deck for deck in decks
+                     if deck['size'] and sum(deck['cards'].values()) == deck['size']]
+        if not decks:
+            continue
+        latest = max(decks, key=lambda deck: deck['updated_at'])
         if since is None or latest['updated_at'] >= since:
             rows.append((entry, latest))
     rows.sort(key=lambda row: row[1]['updated_at'], reverse=True)
@@ -1403,7 +1415,7 @@ def grab_line(name, guild, deck, custom_suffix=()):
     parts.extend(fmt_name(x) for x in custom_suffix)
     extras = list(deck['dominions']) + deck.get('forts', [])
     text = deck_text(deck['commander_id'], extras, deck['cards'])
-    return f"Grabbed deck: {'.'.join(parts)}: {text}"
+    return f"{'.'.join(parts)}: {text}"
 
 
 def print_deck(res, *custom_suffix, mode=None):
@@ -1451,7 +1463,7 @@ def print_deck(res, *custom_suffix, mode=None):
     if forts and game_type not in ('Brawl', 'GW', 'CQ'):
         deck['forts'] = forts
     guild = enemy_udb_entry.guild_name if enemy_udb_entry else None
-    print(grab_line(enemy_name, guild, deck, custom_suffix))
+    print('Grabbed deck:', grab_line(enemy_name, guild, deck, custom_suffix))
 
     if winner is not None and is_player_battle(res, enemy_id) and (known or enemy_size):
         if enemy_size and known > enemy_size:
