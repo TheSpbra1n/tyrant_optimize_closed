@@ -2,7 +2,7 @@
 
 Run these commands from the repository root in Bash or Zsh with Docker running.
 The grabber talks to the game server directly. Battle commands play one fight
-unless you select `arena next <count>` or `brawl all`.
+unless you use `next`, `until` or `brawl all`.
 
 ## Set up once
 
@@ -73,16 +73,24 @@ or `exit` to quit. For a single command, use one of the examples below.
 | `tu_grabber snapshot` | Print each player's latest saved deck as `name: cards`, newest first. |
 | `tu_grabber snapshot comp` | Show each player's latest fully revealed deck. `completed` is an alias for `comp`. |
 | `tu_grabber snapshot guild "^Red Fox" 7 days` | Limit the snapshot to guilds starting with "Red Fox" and decks seen in the last seven days. |
-| `tu_grabber sleep 1.25` | Pause for 1.25 seconds. In the interactive prompt this also sets the delay for `arena next`. |
+| `tu_grabber sleep 1.25` | Pause for 1.25 seconds and set the delay between fights for this session. |
 | `tu_grabber arena` | Fight the first available arena opponent. |
 | `tu_grabber arena next 3` | Play three arena fights with a one-second pause between fights by default. |
+| `tu_grabber arena until 5` | Fight while arena stamina is above 5. |
 | `tu_grabber arena refresh` | Spend **50 gold** once to refresh and list arena opponents without fighting. |
 | `tu_grabber arena 12345` | Fight a specific opponent. Replace 12345 with an ID from `hunt`. |
 | `tu_grabber brawl` | Play one Brawl fight. |
+| `tu_grabber brawl next 5` | Play up to five Brawl fights. |
+| `tu_grabber brawl until 20` | Fight while Brawl energy is above 20. |
 | `tu_grabber brawl rank` | Show your rank, points and up to three ranks on each side without spending energy. |
 | `tu_grabber brawl all` | Play consecutive Brawl fights until the available energy runs out. |
 | `tu_grabber war` | Attack the core (slot 1) in the current guild war. |
 | `tu_grabber war 3` | Attack slot 3 instead. |
+| `tu_grabber war next 5` | Attack the enemy core up to five times. |
+| `tu_grabber war until 10` | Attack the enemy core while Guild War energy is above 10. |
+| `tu_grabber raid` | Fight once in the active raid. |
+| `tu_grabber raid next 5` | Play up to five raid battles. |
+| `tu_grabber raid until 20` | Fight while Raid energy is above 20. |
 | `tu_grabber -u my_second_account grab` | Read the last battle for a different configured account. |
 
 In the interactive prompt, `status` uses the latest data received in this
@@ -91,7 +99,7 @@ session. It runs `init` if the cache is empty, including on a standalone
 Status covers Brawl, Guild War, Conquest and Raid. Energy is shown as
 current/maximum when available. `?` means the server omitted the balance.
 
-### Pasting commands and repeating arena fights
+### Pasting commands and repeating fights
 
 Start `tu_grabber` and paste one command per line. For example, this batch
 lists opponents, waits 1.25 seconds, then plays three fights with a
@@ -104,14 +112,31 @@ arena next 3
 status
 ```
 
-`sleep <seconds>` pauses immediately and sets the delay for subsequent
-`arena next` commands in the same session. Use `sleep 0` to skip the delay.
-Each new session and standalone invocation starts with a one-second delay.
+`sleep <seconds>` pauses immediately and sets the delay between fights
+for `next`, `until` and `brawl all` in the same session. Use `sleep 0` to
+skip the delay. The default is one second.
 
-`arena next <count>` takes a positive integer. Each fight uses the first
-available opponent from a fresh list, just like `arena`. The series stops
-if there is no stamina, no opponent, an API error or an uncertain result.
-It never buys stamina or a rival refresh.
+Arena, Brawl, Guild War and Raid support `next <count>` and `until <amount>`.
+Use a positive integer for `next`. Wins and losses both count.
+`until` checks the current stamina or event energy
+before each fight and stops at or below the specified amount. For example,
+`brawl until 20` starts no fights if you already have 20 energy or less.
+Zero is allowed. `brawl until 0` is equivalent to `brawl all`.
+
+Arena uses the first opponent from a fresh list for each fight. Guild War
+always targets the enemy core (slot 1) by default. To target a different
+fortress slot, put its ID last, as in `war next 5 3` or `war until 10 3`.
+The slot refers to the enemy target. Your active deck stays selected.
+
+Raid checks the boss level before every battle. If several raids are active,
+the command lists their IDs and stops. Put the desired ID last, as in
+`raid next 5 123` or `raid until 20 123`. A series can continue to the next
+level of the same raid. It stops if the raid ID or Guild War match ID changes.
+
+A series stops if resources or opponents run out, the event ends, an API
+request fails or a battle result is uncertain. Event series and `arena until`
+also stop if the balance is unknown or fails to decrease after a fight.
+No series buys refills, pays to refresh opponents or waits for a recharge.
 
 ### Daily quests
 
@@ -143,10 +168,6 @@ use `hunt` to see the current opponents for free and `init` to check your gold.
 guild standings and your personal points separately. Only ranks returned
 by the server are available.
 
-`brawl all` checks event energy before each fight. It stops on an API error,
-an uncertain outcome, or a balance that fails to decrease. It never buys
-refills or waits for energy to recharge.
-
 If a battle times out or the outcome is unclear, check `tu_grabber grab`
 before starting another fight.
 
@@ -162,7 +183,7 @@ Both `user` and `decks` read only the local database. Use `hunt` to update
 profiles for the current arena opponents. Players seen only in battle may
 have a level and Elo of zero and no known guild.
 
-`arena`, `arena next`, `brawl`, `brawl all`, `war` and `grab` save opponent decks after
+Arena, Brawl, Guild War (including series) and `grab` save opponent decks after
 completed PvP battles in the user database (`-b`, default `~/.tu-deck-grabber.udb`).
 PvE opponents and event fortresses are excluded. Existing databases
 can be used as they are. Refreshing opponents with `hunt` keeps the history.

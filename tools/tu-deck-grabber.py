@@ -64,11 +64,15 @@ BASIC_BODY_PARAMS = {
 
 # parse options
 SNAPSHOT_USAGE = 'snapshot [guild "regex"] [from-date <ISO date> | N days | N hours] [comp|completed]'
+BATTLE_USAGE = {
+    'arena': 'arena [refresh|target_user_id|next <count>|until <stamina>]',
+    'brawl': 'brawl [all|rank|next <count>|until <energy>]',
+    'war': 'war [next <count>|until <energy>] [slot_id]',
+    'raid': 'raid [next <count>|until <energy>] [raid_id]',
+}
 COMMANDS = ('init, status, claim <all|brawl|war|raid|conquest>, upgrade deck [preview], '
             'fuse deck [preview], hunt, grab, decks <user_id>, user <id|"regex">, '
-            f'{SNAPSHOT_USAGE}, '
-            'sleep <seconds>, arena [refresh|target_user_id|next <count>], '
-            'brawl [all|rank], war [slot_id], exit')
+            f'{SNAPSHOT_USAGE}, sleep <seconds>, {", ".join(BATTLE_USAGE.values())}, exit')
 parser = optparse.OptionParser(
     usage="%prog [options] [command]",
     description=f"Commands: {COMMANDS}. "
@@ -78,11 +82,14 @@ parser = optparse.OptionParser(
                 "Add comp or completed to select each player's latest fully revealed deck. "
                 "Use claim for event rewards. Arena reports daily quest rewards. "
                 "Use arena refresh to reroll opponents for 50 gold without fighting. "
-                "Arena next plays consecutive fights, one second apart by default. "
+                "For arena, brawl, war and raid, use next to limit the number of fights "
+                "or until to fight while stamina or event energy exceeds the given amount. "
+                "Fights are one second apart by default. "
                 "Sleep pauses now and sets the interval for this session (e.g. sleep 1.25). "
                 "Use brawl rank to see points and nearby ranks, or brawl all to spend "
                 "available Brawl energy. Arena defaults to the first "
-                "available opponent and war to slot 1."
+                "available opponent and war to the enemy core (slot 1). "
+                "Raid uses the only active raid unless you specify its ID."
 )
 
 parser.add_option('-u', '--user', metavar='LOGIN', action='store', help='select user')
@@ -674,7 +681,7 @@ class TUApiClient:
         self.lastUserData = {}
         self.lastEventData = None
         self.lastDailyQuests = {}
-        self.arena_delay = 1.0
+        self.battle_delay = 1.0
         self.login = login
 
     def __enrich_last_data(self, resp, method_name):
@@ -989,9 +996,9 @@ class TUApiClient:
         txt += self.getCardsText0(self.lastUserCards, 'num_owned', card_id2name_resolver)
         return txt
 
-def arena_target(client, requested):
-    data = client.battle_request("getHuntingTargets")
-    if str((data.get("user_data") or {}).get("stamina")) == "0":
+def arena_target(data, requested):
+    profile = data.get("user_data")
+    if isinstance(profile, dict) and str(profile.get("stamina")) == "0":
         raise ApiError("No arena stamina")
     targets = data.get("hunting_targets") or {}
     entries = targets.items() if isinstance(targets, dict) else enumerate(targets)
@@ -1004,38 +1011,41 @@ def arena_target(client, requested):
     raise ApiError("No matching arena opponent. Run hunt to see the current list.")
 
 
-def play_battle(client, mode, selection):
+BATTLE_METHODS = {
+    "arena": "startHuntingBattle",
+    "brawl": "fightBrawlBattle",
+    "war": "startFactionWarBattle",
+    "raid": "fightRaidBattle",
+}
+
+
+def play_battle(client, mode, **params):
     if mode == "arena":
-        target = arena_target(client, selection)
         # A standalone arena call can have a player profile but no quest
         # snapshot yet. Take one before spending stamina.
         if client.lastUserData and client.lastEventData is None and not client.lastDailyQuests:
             client.battle_request("init")
         before = client.lastDailyQuests.copy()
-        reply = client.battle_request("startHuntingBattle", target_user_id=target)
-    elif mode == "brawl":
-        reply = client.battle_request("fightBrawlBattle")
-    else:
-        war = client.battle_request("updateFactionWar").get("faction_war")
-        if not isinstance(war, dict) or not war:
-            raise ApiError("No active guild war")
-        if str(war.get("battle_energy")) == "0":
-            raise ApiError("No guild war energy")
-        reply = client.battle_request("startFactionWarBattle", slot_id=selection or 1)
 
+    reply = client.battle_request(BATTLE_METHODS[mode], **params)
     battle = reply.get("battle_data")
     if not isinstance(battle, dict) or not battle:
         raise ApiError("Missing battle_data. Check the last battle with grab.")
     battle_id = battle.get("battle_id")
     if battle.get("winner") is None and battle.get("end_time") in (None, "", 0, "0"):
-        if not str(battle_id).isdigit() or int(battle_id) <= 0:
-            raise ApiError("Missing battle ID. Check the last battle with grab.")
         if mode == "arena":
             before = client.lastDailyQuests.copy()
-        reply = client.battle_request("playCard", battle_id=battle_id,
-                            host_id=PERSONAL_BODY_PARAMS["user_id"], skip=1)
+        if mode == "raid":
+            # Raid auto-play addresses the current battle with two zero IDs.
+            reply = client.battle_request("playCard", battle_id=0, host_id=0, skip=1)
+        else:
+            if not positive_int(battle_id):
+                raise ApiError("Missing battle ID. Check the last battle with grab.")
+            reply = client.battle_request("playCard", battle_id=battle_id,
+                                          host_id=PERSONAL_BODY_PARAMS["user_id"], skip=1)
         result = reply.get("battle_data")
-        if not isinstance(result, dict) or str(result.get("battle_id", battle_id)) != str(battle_id):
+        if not isinstance(result, dict) or (positive_int(battle_id)
+                and str(result.get("battle_id", battle_id)) != str(battle_id)):
             raise ApiError("Cannot match battle result. Check with grab.")
         if isinstance(battle.get("card_map"), dict) and isinstance(result.get("card_map"), dict):
             result["card_map"] = {**battle["card_map"], **result["card_map"]}
@@ -1048,8 +1058,11 @@ def play_battle(client, mode, selection):
         outcome = "Lose"
     else:
         raise ApiError("Outcome unknown. Use grab to check before starting another battle.")
+    if mode == "raid":
+        print(f"raid: {outcome} (raid #{params['raid_id']}, level {params['raid_level']})")
+        return  # Raid bosses do not belong in the PvP deck history.
     if mode == "arena":
-        battle.setdefault("enemy_id", target)
+        battle.setdefault("enemy_id", params["target_user_id"])
     opponent = battle.get('enemy_name') or '?'
     enemy_id = positive_int(battle.get('enemy_id'))
     if enemy_id and is_player_battle(battle, enemy_id):
@@ -1075,15 +1088,7 @@ def sleep_command(client, value):
         time.sleep(seconds)
     except (ValueError, OverflowError):
         raise ApiError("Usage: sleep <seconds> (non-negative, e.g. 1.25)") from None
-    client.arena_delay = seconds
-
-
-def play_next_arena(client, count):
-    for index in range(count):
-        if index and client.arena_delay:
-            time.sleep(client.arena_delay)
-        play_battle(client, "arena", None)
-        print(f"Arena fights completed: {index + 1}/{count}")
+    client.battle_delay = seconds
 
 
 def show_brawl_rank(client):
@@ -1146,29 +1151,122 @@ def show_brawl_rank(client):
         print(f"{marker} {place:>6} {str(row.get('points', '?')):>10}  {row.get('name') or '?'}")
 
 
-def play_all_brawl(client):
-    previous_energy = None
+def arena_stamina(client, targets):
+    profile = targets.get("user_data")
+    if not isinstance(profile, dict) or profile.get("stamina") is None:
+        profile = client.battle_request("init").get("user_data")
+    return profile.get("stamina") if isinstance(profile, dict) else None
+
+
+def raid_state(client, requested):
+    state = client.battle_request("getRaidInfo")
+    raids = state.get("raid_info") or {}
+    if not isinstance(raids, dict):
+        raise ApiError("Unexpected raid_info response")
+    events = state.get("current_raids")
+    active = {}
+    for key, info in raids.items():
+        if not event_active(info) or str(info.get("status", 0)) != "0":
+            continue
+        if str(info.get("claimed_rewards")).lower() in ("1", "true"):
+            continue
+        raid_id = positive_int(info.get("raid_id", key))
+        if not raid_id:
+            raise ApiError("Cannot determine raid ID. Stopping.")
+        event = events.get(str(raid_id)) if isinstance(events, dict) else None
+        if (event and not event_active(event)) or (info.get("event") and not event_active(info["event"])):
+            continue
+        if requested is None or requested == raid_id:
+            active[raid_id] = info
+    if len(active) > 1:
+        ids = ", ".join(map(str, sorted(active)))
+        raise ApiError(f"Multiple active raids ({ids}). Specify the raid ID last.")
+    if not active:
+        raise ApiError("No matching active raid.")
+    return next(iter(active.items()))
+
+
+def event_state(client, mode, selection):
+    """Return the event or match ID and the player's current battle data."""
+    if mode == "raid":
+        return raid_state(client, selection)
+    if mode == "war":
+        state = client.battle_request("updateFactionWar")
+        war = state.get("faction_war")
+        if not event_active(war):
+            raise ApiError("No active guild war")
+        player = war
+        if energy_values(war)[0] is None:
+            event = state.get("faction_war_event_info")
+            player = event.get("user_info") if isinstance(event, dict) else None
+        return war.get("faction_war_id"), player
+    state = client.battle_request("init")
+    brawl = state.get("active_brawl_data")
+    if not event_active(brawl):
+        return None, None
+    return brawl.get("id"), state.get("player_brawl_data") or {}
+
+
+def play_battles(client, mode, selection=None, *, count=None, until=None):
+    single = count is None and until is None
+    if single:
+        if mode == "brawl":
+            return play_battle(client, mode)
+        count = 1
+    check_balance = mode != "arena" or until is not None
+    previous = None
+    event_id = None
     completed = 0
-    while True:
-        state = client.battle_request("init")
-        if not state.get("active_brawl_data"):
-            print("No active Brawl.")
-            break
-        player = state.get("player_brawl_data")
-        energy = player.get("energy") if isinstance(player, dict) else None
-        remaining = energy.get("battle_energy") if isinstance(energy, dict) else energy
-        if not str(remaining).isdecimal():
-            raise ApiError("Cannot determine Brawl energy. Stopping.")
-        remaining = int(remaining)
-        if remaining == 0:
-            break
-        if previous_energy is not None and remaining >= previous_energy:
-            raise ApiError("Brawl energy did not decrease. Check the last battle with grab.")
-        print(f"Brawl energy: {remaining}")
-        play_battle(client, "brawl", None)
+    title = "Guild War" if mode == "war" else mode.title()
+    resource = "Arena stamina" if mode == "arena" else f"{title} energy"
+    while count is None or completed < count:
+        if completed and client.battle_delay:
+            time.sleep(client.battle_delay)
+
+        # Refresh after the delay so a match or raid level cannot go stale during it.
+        if mode == "arena":
+            targets = client.battle_request("getHuntingTargets")
+            remaining = arena_stamina(client, targets) if check_balance else None
+        else:
+            current_id, player = event_state(client, mode, selection)
+            if mode == "brawl" and player is None:
+                print("No active Brawl.")
+                break
+            if completed and str(current_id) != str(event_id):
+                raise ApiError(f"{title} changed. Stopping.")
+            event_id = current_id
+            remaining, _ = energy_values(player)
+
+        if check_balance:
+            if not str(remaining).isdecimal():
+                raise ApiError(f"Cannot determine {resource}. Stopping.")
+            remaining = int(remaining)
+            if not single:
+                print(f"{resource}: {remaining}")
+            if remaining <= (until or 0):
+                if single:
+                    raise ApiError(f"No {resource}")
+                break
+            if previous is not None and remaining >= previous:
+                raise ApiError(f"{resource} did not decrease. Check the last battle with grab.")
+            previous = remaining
+
+        if mode == "arena":
+            play_battle(client, mode, target_user_id=arena_target(targets, selection))
+        elif mode == "war":
+            play_battle(client, mode, slot_id=selection or 1)
+        elif mode == "raid":
+            level = player.get("raid_level")
+            if not str(level).isdecimal():
+                raise ApiError("Cannot determine raid level. Stopping.")
+            play_battle(client, mode, raid_id=event_id, raid_level=level)
+        else:
+            play_battle(client, mode)
         completed += 1
-        previous_energy = remaining
-    print(f"Brawl fights completed: {completed}")
+        if count is not None and not single:
+            print(f"{title} fights completed: {completed}/{count}")
+    if count is None or completed < count:
+        print(f"{title} fights completed: {completed}")
 
 
 def doHuntAndEnrichUserDb(client, refresh=False):
@@ -1476,42 +1574,43 @@ def print_deck(res, *custom_suffix, mode=None):
             sync_user_db()
 
 
-def event_energy(data):
+def energy_values(data):
     if not isinstance(data, dict):
-        return "?"
+        return None, None
     energy = data.get("energy", data)
     if isinstance(energy, dict):
-        current = energy.get("battle_energy")
-        maximum = energy.get("max_battle_energy")
-    else:
-        current = energy
-        maximum = data.get("max_battle_energy")
+        return energy.get("battle_energy"), energy.get("max_battle_energy")
+    return energy, data.get("max_battle_energy")
+
+
+def event_energy(data):
+    current, maximum = energy_values(data)
     if not str(current).isdecimal():
         return "?"
     return f"{current}/{maximum}" if str(maximum).isdecimal() else str(current)
 
 
-def active_events(events):
+def event_active(event):
+    if not isinstance(event, dict) or not event:
+        return False
+    try:
+        start = int(event.get("start_time") or 0)
+        end = int(event.get("end_time") or 0)
+    except (TypeError, ValueError):
+        return False
     now = int(time.time())
+    return start <= now and (not end or now < end)
 
-    def active(event):
-        if not isinstance(event, dict) or not event:
-            return False
-        try:
-            start = int(event.get("start_time") or 0)
-            end = int(event.get("end_time") or 0)
-        except (TypeError, ValueError):
-            return False
-        return start <= now and (not end or now < end)
 
+def active_events(events):
     brawl = events.get("active_brawl_data")
-    if active(brawl):
+    if event_active(brawl):
         yield "Brawl", brawl, events.get("player_brawl_data")
     war = events.get("active_war_event")
-    if active(war):
+    if event_active(war):
         yield "Guild War", war, events.get("faction_war")
     conquest = events.get("conquest_data")
-    if active(conquest):
+    if event_active(conquest):
         yield "Conquest", conquest, conquest.get("user_conquest_data")
     raids = events.get("current_raids")
     info = events.get("raid_info")
@@ -1520,7 +1619,7 @@ def active_events(events):
             player = info.get(raid_id) if isinstance(info, dict) else None
             if isinstance(player, dict) and str(player.get("status", 0)) != "0":
                 continue
-            if active(raid):
+            if event_active(raid):
                 yield "Raid", raid, player
 
 
@@ -1593,6 +1692,28 @@ def claim_rewards(client, event):
             raise ApiError(f"{failed} raid claim(s) not confirmed")
 
 
+def battle_command(client, mode, args):
+    count = until = selection = None
+    action = args[0].lower() if args else ""
+    if action in ("next", "until"):
+        value = args[1] if len(args) >= 2 else ""
+        if action == "next":
+            count = positive_int(value)
+            if not count:
+                raise ApiError(f"Usage: {mode} next <count> (positive integer)")
+        else:
+            if not value.isdecimal():
+                raise ApiError(f"Usage: {mode} until <amount> (non-negative integer)")
+            until = int(value)
+        args = args[2:]
+    if args:
+        accepts_id = mode in ("war", "raid") or (mode == "arena" and action not in ("next", "until"))
+        if not accepts_id or len(args) != 1 or not re.fullmatch(r"[1-9][0-9]*", args[0]):
+            raise ApiError(f"Usage: {BATTLE_USAGE[mode]}")
+        selection = int(args[0])
+    play_battles(client, mode, selection, count=count, until=until)
+
+
 def run_command(client, words):
     command = words[0].lower()
     if command == "sleep":
@@ -1614,22 +1735,12 @@ def run_command(client, words):
         fuse_deck(client, preview=len(words) == 3)
     elif command == "arena" and len(words) == 2 and words[1].lower() == "refresh":
         doHuntAndEnrichUserDb(client, refresh=True)
-    elif command == "arena" and len(words) > 1 and words[1].lower() == "next":
-        count = positive_int(words[2]) if len(words) == 3 else None
-        if not count:
-            raise ApiError("Usage: arena next <count> (positive integer)")
-        play_next_arena(client, count)
     elif command == "brawl" and len(words) == 2 and words[1].lower() == "rank":
         show_brawl_rank(client)
     elif command == "brawl" and len(words) == 2 and words[1].lower() == "all":
-        play_all_brawl(client)
-    elif command in ("arena", "war", "brawl"):
-        selection = None
-        if len(words) > 1:
-            if command == "brawl" or len(words) != 2 or not re.fullmatch(r"[1-9][0-9]*", words[1]):
-                raise ApiError("Expected arena [refresh|target_user_id|next <count>], brawl [all|rank] or war [slot_id]")
-            selection = int(words[1])
-        play_battle(client, command, selection)
+        play_battles(client, "brawl", until=0)
+    elif command in BATTLE_USAGE:
+        battle_command(client, command, words[1:])
     elif command == "grab":
         doGrabLastDeck(client, *words[1:])
     elif command == "snapshot":
@@ -2225,8 +2336,8 @@ with PoolManager(1,
                 continue
             if not args:
                 continue
-            if (args[0] in ('init', 'status', 'upgrade', 'arena', 'claim', 'decks', 'user', 'snapshot', 'sleep', 'help')
-                    or args[0] in CLAIM_METHODS or args[:2] == ['fuse', 'deck']):
+            if (args[0] in ('init', 'status', 'upgrade', 'claim', 'decks', 'user', 'snapshot', 'sleep', 'help')
+                    or args[0] in BATTLE_USAGE or args[0] in CLAIM_METHODS or args[:2] == ['fuse', 'deck']):
                 execute(client, args)
                 continue
             if (args[0] in ('exit', 'quit')):
@@ -2256,7 +2367,7 @@ with PoolManager(1,
                     f'ERROR: unknown command: {line} (supported: '
                     f'[ init | status | claim <all|brawl|war|raid|conquest> | grab | decks <user_id> | hunt | upgrade | fuse | salvage | buyback | buy20 '
                     f'| card | user <id|"regex"> | {SNAPSHOT_USAGE} | dump | deck | dom | sleep <seconds> '
-                    f'| arena [refresh|target_user_id|next <count>] | brawl [all|rank] | war | help | exit/quit ])')
+                    f'| {" | ".join(BATTLE_USAGE.values())} | help | exit/quit ])')
         except Exception as e:
             print(f'ERROR: failed processing command {args[0]}: {e}')
             import traceback
